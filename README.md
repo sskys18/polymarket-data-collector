@@ -1,317 +1,142 @@
 # Polymarket Data Collector
 
-A Python application that collects and stores Polymarket market data in PostgreSQL.
+A Python service that discovers Polymarket CLOB markets and stores midpoint prices in PostgreSQL. The collector uses public CLOB endpoints and does not require an API key.
 
-## Features
+## Collection flow
 
-- **Market Discovery**: Fetches all available markets from Polymarket CLOB API
-- **Real-Time Collection**: Collects midpoint prices every 1 minute (60s) for ACTIVE markets only
-- **Time-Series Storage**: Optimized PostgreSQL schema with proper indexing for time-series queries
-- **Concurrent Processing**: Batch API calls with semaphore-controlled concurrency
+1. At startup, `MarketDiscoveryService` paginates through the CLOB markets endpoint and upserts metadata for each outcome token into `markets`.
+2. The recurring collector requests markets from the CLOB sampling-markets endpoint, keeps markets marked active and not closed, requests token midpoints in batches, and inserts the returned prices into `market_prices`.
+3. A collection failure is logged. The main loop waits for the configured interval and then tries again.
 
-## Project Structure
+The entry point is `python -m src.main`. It does not run `HistoricalCollector`. That class has a separate `backfill_all_markets()` method that can save one current midpoint snapshot for each market token when called by application code. It does not retrieve historical price candles.
 
-```
-polymarket-data-collector/
-├── terraform/          # Infrastructure as code (PostgreSQL in Docker)
-├── src/
-│   ├── config.py       # Settings management
-│   ├── database.py     # Async SQLAlchemy setup
-│   ├── models.py       # Database models
-│   ├── collectors/     # Data collection modules
-│   └── main.py         # Application entry point
-├── alembic/            # Database migrations
-└── pyproject.toml      # Dependencies
-```
+## Inputs and configuration
 
-## Prerequisites
+Market and price data come from the public Polymarket CLOB API. PostgreSQL is the required writable output store. Settings are read from environment variables or a `.env` file in the working directory; names are case-insensitive.
 
-- Python 3.9+
-- Docker
-- Terraform
-- SSH access to GitHub (for installing exchange-adapters)
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | Required | PostgreSQL connection string. |
+| `COLLECTION_INTERVAL_SECONDS` | `60` | Seconds between midpoint collection passes. |
+| `BATCH_SIZE` | `100` | Token requests per midpoint API batch. |
+| `MAX_CONCURRENT_REQUESTS` | `10` | Maximum concurrent batch requests. |
+| `LOG_LEVEL` | `INFO` | Python logging level. |
 
-## Quick Start with Docker
+For example, a local PostgreSQL connection can be configured in `.env` as:
 
-The easiest way to run the collector is using Docker:
-
-```bash
-# Clone the repository
-git clone https://github.com/sskys18/polymarket-data-collector.git
-cd polymarket-data-collector
-
-# Create .env file (optional - uses defaults if not provided)
-cp .env.example .env
-# Edit .env if you want to change the database password or other settings
-
-# Start everything (PostgreSQL + Collector)
-docker-compose up -d
-
-# View logs
-docker-compose logs -f collector
-
-# Stop everything
-docker-compose down
-```
-
-This will:
-- Start PostgreSQL database on port 5432
-- Run database migrations automatically
-- Start the price collector (collects every 1 minute)
-- Persist data in a Docker volume
-
-## Installation (Manual)
-
-### 1. Provision Database
-
-```bash
-cd terraform
-terraform init
-terraform apply -var="database_password=YOUR_SECURE_PASSWORD"
-```
-
-This will create:
-- PostgreSQL 16 container on port 5433
-- Persistent volume for data storage
-
-### 2. Install Dependencies
-
-```bash
-cd ..
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-pip install -e .
-```
-
-This will install:
-- `exchange-adapters` from GitHub
-- SQLAlchemy with async support
-- Pydantic for settings
-- Alembic for migrations
-- asyncpg for PostgreSQL"
-
-### 3. Configure Environment
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` with your database password:
-
-```bash
-DATABASE_URL=postgresql://polymarket:YOUR_PASSWORD@localhost:5433/polymarket_data
-COLLECTION_INTERVAL_SECONDS=60  # 1 minute
+```dotenv
+DATABASE_URL=postgresql://polymarket:replace-with-a-password@127.0.0.1:5432/polymarket_data
+COLLECTION_INTERVAL_SECONDS=60
 BATCH_SIZE=100
 MAX_CONCURRENT_REQUESTS=10
 LOG_LEVEL=INFO
 ```
 
-### 4. Run Database Migrations
+URL-encode special characters in the database username or password. The application converts a `postgresql://` URL to the async PostgreSQL driver form when it creates the SQLAlchemy engine.
 
-```bash
-alembic upgrade head
+## Run with Docker Compose
+
+From the repository root, create an untracked `.env` file and set a strong, URL-safe database password. Compose uses `DATABASE_PASSWORD` to configure PostgreSQL and interpolates it into the collector's `DATABASE_URL` without URL-encoding. Do not rely on the development fallback in `docker-compose.yml` for a shared or exposed database.
+
+```dotenv
+DATABASE_PASSWORD=replace-with-a-strong-password
+COLLECTION_INTERVAL_SECONDS=60
+BATCH_SIZE=100
+MAX_CONCURRENT_REQUESTS=10
+LOG_LEVEL=INFO
 ```
 
-This creates the following tables:
-- `markets` - Market metadata (active status, questions, etc.)
-- `market_prices` - Unified time-series table for all midpoint prices
-
-## Usage
-
-### Start the Collector
+Start PostgreSQL and the collector:
 
 ```bash
+docker compose up --build -d
+docker compose logs -f collector
+```
+
+The collector image applies Alembic migrations before starting the service. PostgreSQL is published on local port `5432`; database files persist in the `postgres_data` named volume. `docker compose down` stops the services without removing that volume. `docker compose down -v` deletes the volume and its data.
+
+## Run the collector on the host
+
+Use an existing PostgreSQL database, set `DATABASE_URL` and any desired collection settings in `.env`, then install and start the application:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+alembic upgrade head
 python -m src.main
 ```
 
-The application will:
+The project requires Python 3.9 or later. The install includes the Polymarket exchange adapter declared in `pyproject.toml`. Press `Ctrl+C` to stop the collector.
 
-1. **Discover Markets** - Fetch all markets from Polymarket CLOB API (once at startup)
-2. **Real-Time Collection** - Collect midpoint prices for ACTIVE markets every 1 minute (continuous loop)
+The `terraform/` directory is an optional AWS PostgreSQL provisioner. It creates billable EC2 and networking resources, restricts SSH and PostgreSQL ingress to the detected public IP, and writes a generated SSH private key locally. Review the Terraform configuration before applying it, and keep its state and generated key private. To provision it, provide AWS credentials and run:
 
-### Stop the Collector
+```bash
+cd terraform
+terraform init
+terraform apply -var='database_password=replace-with-a-strong-url-safe-password'
+```
 
-Press `Ctrl+C` to gracefully shutdown.
+Set the resulting PostgreSQL connection string as `DATABASE_URL` for a host-installed collector.
 
-## Database Schema
+## PostgreSQL output
 
-### `markets` Table
+The collector writes to two tables created by the Alembic migrations:
 
-Stores market metadata:
-- `token_id` (PK) - Unique token identifier
-- `question` - Market question text
-- `outcome` - Specific outcome for this token
-- `active` / `closed` - Market status
-- Indexes on `active` and `closed`
+- `markets`: one row per outcome token. Columns include `token_id` (primary key), `condition_id`, `question`, `outcome`, `active`, `closed`, and creation/update timestamps.
+- `market_prices`: one row per token and collection timestamp. Columns include `id`, `token_id` (foreign key to `markets.token_id`), `price` (midpoint stored as `NUMERIC(18,16)`), `timestamp` (Unix seconds), and `collected_at` (database timestamp).
 
-### `market_prices` Table
+A unique constraint on `(token_id, timestamp)` prevents duplicate samples at the same timestamp. Inserts use conflict handling that leaves an existing row unchanged. The service writes database rows and logs; it does not produce CSV or JSON export files.
 
-Unified time-series table for all midpoint prices:
-- `id` (PK) - Auto-incrementing primary key
-- `token_id` (FK) - Reference to market
-- `price` - Midpoint price (DECIMAL 18,16) in range [0, 1]
-- `timestamp` - Unix timestamp (seconds)
-- `collected_at` - Database timestamp of collection
-- Unique constraint on `(token_id, timestamp)`
-- Composite indexes for time-series queries: `(timestamp, token_id)` and `(token_id, timestamp)`
-
-## Query Examples
+Example queries:
 
 ```sql
--- Get latest prices for all active markets
-SELECT m.question, m.outcome, p.price, p.timestamp
-FROM market_prices p
-JOIN markets m ON p.token_id = m.token_id
-WHERE m.active = true
+-- Most recent samples for active markets
+SELECT m.question, m.outcome, p.price, p.timestamp, p.collected_at
+FROM market_prices AS p
+JOIN markets AS m ON m.token_id = p.token_id
+WHERE m.active IS TRUE AND m.closed IS FALSE
 ORDER BY p.timestamp DESC
 LIMIT 100;
 
--- Get price history for a specific market
+-- Price history for one outcome token
 SELECT timestamp, price, collected_at
 FROM market_prices
 WHERE token_id = 'YOUR_TOKEN_ID'
-ORDER BY timestamp ASC;
+ORDER BY timestamp;
 
--- Get price changes over time (hourly snapshots)
-SELECT
-    token_id,
-    MIN(price) as min_price,
-    MAX(price) as max_price,
-    AVG(price) as avg_price,
-    COUNT(*) as data_points
+-- 24-hour price range by token
+SELECT token_id, MIN(price) AS min_price, MAX(price) AS max_price,
+       AVG(price) AS avg_price, COUNT(*) AS data_points
 FROM market_prices
-WHERE timestamp >= EXTRACT(EPOCH FROM NOW() - INTERVAL '24 hours')
+WHERE timestamp >= EXTRACT(EPOCH FROM NOW() - INTERVAL '24 hours')::bigint
 GROUP BY token_id;
-
--- Count total markets
-SELECT COUNT(*) FROM markets;
-
--- Count active markets
-SELECT COUNT(*) FROM markets WHERE active = true;
-
--- Count total price records
-SELECT COUNT(*) FROM market_prices;
 ```
 
-## Configuration
+## Migrations and troubleshooting
 
-All settings are configured via environment variables in `.env`:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DATABASE_URL` | - | PostgreSQL connection string (required) |
-| `COLLECTION_INTERVAL_SECONDS` | 3600 | Seconds between price collections (1 hour) |
-| `BATCH_SIZE` | 100 | API request batch size for midpoint fetching |
-| `MAX_CONCURRENT_REQUESTS` | 10 | Max concurrent batch requests |
-| `LOG_LEVEL` | INFO | Logging level (DEBUG, INFO, WARN, ERROR) |
-
-## Troubleshooting
-
-### Database Connection Errors
+For a host-installed collector, apply schema changes with:
 
 ```bash
-# Check if PostgreSQL is running
-docker ps | grep polymarket_postgres
-
-# Check logs
-docker logs polymarket_postgres
-```
-
-### Missing Dependencies
-
-```bash
-# Reinstall with SSH key
-pip install -e . --force-reinstall
-```
-
-### Migration Issues
-
-```bash
-# Generate new migration
-alembic revision --autogenerate -m "description"
-
-# Apply migrations
 alembic upgrade head
-
-# Rollback last migration
-alembic downgrade -1
 ```
 
-## Testing
+For Compose, inspect service status and logs with:
 
-### Test API Methods
-
-Before running the full collector, you can test API connectivity:
-
-**Test Working Price Methods:**
 ```bash
+docker compose ps
+docker compose logs postgres
+docker compose logs collector
+```
+
+The script-style tests in `tests/` include live API checks. They need network access to Polymarket and are separate from the long-running collector. For example:
+
+```bash
+python tests/test_api_only.py
 python tests/test_working_prices.py
 ```
 
-This will:
-- Fetch active markets
-- Test `get_midpoint()` API on sample tokens
-- Display success rates and timing metrics
-- Estimate full collection time
-
-**Test API Connectivity:**
-```bash
-python tests/test_api_only.py
-```
-
-This will:
-- Test cursor-based pagination
-- Fetch all markets without database
-- Verify API responses
-
-### Prerequisites for Tests
-
-Make sure you have:
-1. Dependencies installed (`pip install -e .`)
-2. Active internet connection for API calls
-
-Database tests will require:
-1. Database running (`terraform apply`)
-2. Environment configured (`.env` file)
-3. Migrations applied (`alembic upgrade head`)
-
-## Development
-
-### Create New Migration
-
-```bash
-alembic revision --autogenerate -m "Add new column"
-alembic upgrade head
-```
-
-### Reset Database
-
-```bash
-# WARNING: This deletes all data
-terraform destroy
-terraform apply -var="database_password=YOUR_PASSWORD"
-alembic upgrade head
-```
-
-## Architecture
-
-- **Async I/O**: Uses asyncio and async SQLAlchemy for efficient concurrent operations
-- **Batch API Processing**: Uses `get_midpoints()` batch API to fetch 100 tokens per request
-- **Concurrent Execution**: `asyncio.gather()` processes multiple batches in parallel
-- **Rate Limiting**: Semaphore limits to 10 concurrent requests to prevent API throttling
-- **Time-Series Optimization**: Composite indexes on (timestamp, token_id) for fast queries
-- **Error Handling**: Continues on individual failures, logs errors without stopping collection
-- **Upsert Logic**: Prevents duplicates using PostgreSQL `ON CONFLICT DO NOTHING`
-- **Two-Phase Strategy**:
-  - Phase 2: Initial snapshot of ALL markets (~35,770 tokens) takes ~10-20 seconds
-  - Phase 3: Hourly updates of ACTIVE markets (~2,000 tokens) takes ~1-2 seconds
-
-## License
-
-MIT
-
 ## References
 
-- [Polymarket CLOB API Docs](https://docs.polymarket.com/)
-- [Exchange Adapters GitHub](https://github.com/sskys18/exchange-adapter)
+- [Polymarket CLOB API](https://docs.polymarket.com/)
+- [Exchange adapter used by this project](https://github.com/sskys18/exchange-adapter)
